@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Portfolio Hierarchies</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#/trees">Portfolio Hierarchies</a>
+    <nav>
+      <a href="#/nodes" data-nav="nodes">Nodes</a>
+      <a href="#/trees" data-nav="trees">Trees</a>
+    </nav>
+    <div class="asof-bar">
+      <label for="as-of">As of</label>
+      <input id="as-of" type="date" max="9999-12-31" title="Show nodes, trees and hierarchies as they are on this date">
+      <button type="button" class="btn small" id="as-of-today">Today</button>
+    </div>
+    <span id="db-badge" class="db-badge" title=""></span>
+  </header>
+
+  <main id="view" aria-live="polite"></main>
+
+  <dialog id="edit-dialog">
+    <form method="dialog" id="edit-form">
+      <h2 id="edit-title"></h2>
+      <label id="name-field">Name
+        <input name="name" required maxlength="255" autocomplete="off">
+      </label>
+      <label id="code-field">Code (business key)
+        <input name="code" maxlength="100" pattern="[A-Za-z0-9_.\-]+" autocomplete="off" spellcheck="false"
+               placeholder="e.g. EQ_DM_NA" title="Letters A–Z, digits and _ - . (no spaces)">
+        <span class="hint" id="code-hint"></span>
+      </label>
+      <label id="tag-field">Tag
+        <input name="tag" maxlength="100" autocomplete="off" placeholder="e.g. asset-class">
+      </label>
+      <label id="desc-field">Description
+        <textarea name="description" rows="3" maxlength="2000"></textarea>
+      </label>
+      <fieldset id="effective-fields" class="effective">
+        <legend>When does this apply?</legend>
+        <div class="row2">
+          <label>Mode
+            <select name="mode">
+              <option value="change">Change effective from date (new version)</option>
+              <option value="correct">Correct the version valid on date</option>
+            </select>
+          </label>
+          <label>Date
+            <input name="effective_from" type="date" max="9999-12-31">
+          </label>
+        </div>
+        <p class="hint" id="effective-hint"></p>
+      </fieldset>
+      <div id="lifespan-fields">
+        <div class="row2">
+          <label>Valid from
+            <input name="valid_from" type="date" max="9999-12-31">
+          </label>
+          <label>Valid until
+            <input name="valid_until" type="date" max="9999-12-31">
+          </label>
+        </div>
+        <p class="hint">The lifespan is the range [valid from, valid until): on the "valid until" date the item no longer exists. Leave a field empty for no limit.</p>
+      </div>
+      <div id="edit-extra"></div>
+      <p class="form-error" id="edit-error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" id="edit-cancel">Cancel</button>
+        <button type="submit" class="btn primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toasts" class="toasts" role="status"></div>
+</body>
+</html>
