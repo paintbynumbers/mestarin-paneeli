@@ -539,6 +539,7 @@ async function renderTreeEditor(treeId) {
     parentOf: new Map(),     // childId -> parentId|null  (presence = in tree)
     original: '',
     originalPos: new Map(),  // childId -> "parent:order"
+    rows: new Map(),         // childId -> saved hierarchy row valid on asOf (valid_from / valid_until)
     collapsed: new Set(),
     selected: null,
     paletteQuery: '',
@@ -645,6 +646,7 @@ async function renderTreeEditor(treeId) {
     s.period = { from: hier.period_from, until: hier.period_until };
     s.changeDates = hier.change_dates;
     s.history = hist;
+    s.rows = new Map(hier.items.map((it) => [it.child_node_id, it]));
     s.children = new Map();
     s.parentOf = new Map();
     s.originalPos = new Map();
@@ -806,8 +808,14 @@ async function renderTreeEditor(treeId) {
         hasKids && !open ? h('span', { class: 'badge' }, kids(id).length) : null,
         tagBadge(node?.tag),
         node && !isValidOn(node, s.asOf) ? h('span', { class: 'badge danger', title: `Node validity ${fmt(node.valid_from)} – ${node.valid_until ?? '∞'}` }, 'not valid') : null,
+        s.rows.get(id)?.valid_until && !isChanged
+          ? h('span', { class: 'badge warn', title: `Position valid ${range(s.rows.get(id).valid_from, s.rows.get(id).valid_until)}` }, `until ${s.rows.get(id).valid_until}`)
+          : null,
         h('code', { class: 'code' }, node?.code ?? `#${id}`),
         h('span', { class: 'ops' },
+          s.rows.has(id) && !isChanged
+            ? opBtn('📅', `Validity in this tree: ${range(s.rows.get(id).valid_from, s.rows.get(id).valid_until)}…`, () => editRowValidity(s.rows.get(id)))
+            : null,
           opBtn('↑', 'Move up (Alt+↑)', () => moveBy(id, -1)),
           opBtn('↓', 'Move down (Alt+↓)', () => moveBy(id, 1)),
           opBtn('←', 'Outdent (Alt+←)', () => outdent(id)),
@@ -971,17 +979,41 @@ async function renderTreeEditor(treeId) {
         : h('table', { class: 'data' },
           h('thead', {}, h('tr', {},
             h('th', {}, 'Node'), h('th', {}, 'Parent'), h('th', {}, 'Order'),
-            h('th', {}, 'Valid from'), h('th', {}, 'Valid until'), h('th', {}, 'Status'))),
+            h('th', {}, 'Valid from'), h('th', {}, 'Valid until'), h('th', {}, 'Status'), h('th', {}))),
           h('tbody', {}, rows.map((r) => h('tr', { class: r.active ? '' : 'inactive' },
             h('td', { class: 'name' }, nodeName(r.child_node_id), ' ', h('code', { class: 'code' }, s.nodes.get(r.child_node_id)?.code ?? `#${r.child_node_id}`)),
             h('td', {}, r.parent_node_id == null ? h('span', { class: 'muted' }, '(root)') : nodeName(r.parent_node_id)),
             h('td', { class: 'num' }, r.child_sort_order),
             h('td', { class: 'num' }, fmt(r.valid_from)),
             h('td', { class: 'num' }, fmt(r.valid_until)),
-            h('td', {}, versionBadge(r))))))));
+            h('td', {}, versionBadge(r)),
+            h('td', { class: 'actions' }, h('button', { class: 'btn small', onclick: () => editRowValidity(r) }, 'Validity…'))))))));
   }
 
   // ---- actions
+  function editRowValidity(row) {
+    if (isDirty()) { toast('Save or discard your changes to the hierarchy first.', 'warn'); return; }
+    const parent = row.parent_node_id == null ? 'the root level' : `“${nodeName(row.parent_node_id)}”`;
+    openEditDialog({
+      kind: 'row', mode: 'lifespan',
+      title: `“${nodeName(row.child_node_id)}” under ${parent}`,
+      values: { valid_from: row.valid_from, valid_until: row.valid_until },
+      extra: h('p', { class: 'hint' },
+        `Currently valid ${range(row.valid_from, row.valid_until)}. Changes when the node is in this position of the tree. `,
+        'An adjacent row of the same node (e.g. its previous or next position) is shortened if the new period overlaps it. ',
+        'Child nodes must fit inside the period in which their parent is in the tree.'),
+      onSave: async (body) => {
+        const res = await api('PUT', `/api/trees/${treeId}/hierarchy/row-validity`, {
+          version: s.version, child_node_id: row.child_node_id,
+          row_valid_from: row.valid_from, row_valid_until: row.valid_until, ...body,
+        });
+        toast(`Validity saved: ${range(res.row.valid_from, res.row.valid_until)}.`);
+        res.warnings.forEach((w) => toast(w, 'warn'));
+        await reload(false);
+      },
+    });
+  }
+
   async function changeDate(d) {
     if (d === s.asOf) { setAsOf(d, { rerender: false }); return; }
     if (isDirty() && !confirm('Discard unsaved changes?')) { drawToolbar(); setAsOf(s.asOf, { rerender: false }); return; }

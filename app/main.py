@@ -57,6 +57,15 @@ class HierarchyItemIn(BaseModel):
     child_sort_order: int
 
 
+class RowValidityIn(BaseModel):
+    version: str | None = Field(None, description="The version value from GET; prevents overwriting concurrent changes.")
+    child_node_id: int
+    row_valid_from: date | None = Field(None, description="Current valid_from of the row to change (null = unbounded).")
+    row_valid_until: date | None = Field(None, description="Current valid_until of the row to change (null = unbounded).")
+    valid_from: date | None = Field(None, description="New valid_from (null = unbounded).")
+    valid_until: date | None = Field(None, description="New valid_until (null = unbounded).")
+
+
 class HierarchyIn(BaseModel):
     version: str | None = Field(None, description="The version value from GET; prevents overwriting concurrent changes.")
     effective_from: date | None = Field(None, description="Date from which the hierarchy applies (default today).")
@@ -199,6 +208,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         t = today()
         items = [repo.HierarchyItem(i.child_node_id, i.parent_node_id, i.child_sort_order) for i in body.items]
         return tx(repo.save_hierarchy, tree_id, items, body.version, body.effective_from or t, t)
+
+    @app.put("/api/trees/{tree_id}/hierarchy/row-validity")
+    def set_row_validity(tree_id: int, body: RowValidityIn):
+        return tx(
+            repo.set_row_validity, tree_id, body.child_node_id, body.row_valid_from, body.row_valid_until,
+            body.valid_from, body.valid_until, body.version, today(),
+        )
 
     @app.get("/api/trees/{tree_id}/history")
     def hierarchy_history(tree_id: int):

@@ -613,6 +613,43 @@ def _merge_rows(rows: list[HRow]) -> list[HRow]:
     return out
 
 
+def _write_rows(conn: Connection, tree_id: int, old: list[HRow], new: list[HRow]) -> None:
+    """Writes the difference between the tree's old and new hierarchy rows."""
+    old_set, new_set = set(old), set(new)
+    for r in old:
+        if r not in new_set:
+            conn.execute(
+                delete(H).where(
+                    H.c.portfolio_node_tree_id == tree_id,
+                    H.c.child_node_id == r.child,
+                    H.c.valid_range == r.validity,
+                )
+            )
+    new_rows = [
+        {
+            "portfolio_node_tree_id": tree_id,
+            "parent_node_id": r.parent,
+            "child_node_id": r.child,
+            "child_sort_order": r.order,
+            "valid_range": r.validity,
+        }
+        for r in new
+        if r not in old_set
+    ]
+    if new_rows:
+        conn.execute(insert(H), new_rows)
+
+
+def _row_dict(r: HRow) -> dict:
+    return {
+        "child_node_id": r.child,
+        "parent_node_id": r.parent,
+        "child_sort_order": r.order,
+        "valid_from": r.validity.lower,
+        "valid_until": r.validity.upper,
+    }
+
+
 def get_hierarchy(conn: Connection, tree_id: int, as_of: date, today: date) -> dict:
     tree = get_tree(conn, tree_id, as_of)
     rows = _tree_rows(conn, tree_id)
@@ -732,30 +769,7 @@ def save_hierarchy(
         if child not in current or current[child].position != (parent, order):
             out.append(HRow(child, parent, order, window))
     out = _merge_rows(out)
-
-    old_set, new_set = set(rows), set(out)
-    for r in rows:
-        if r not in new_set:
-            conn.execute(
-                delete(H).where(
-                    H.c.portfolio_node_tree_id == tree_id,
-                    H.c.child_node_id == r.child,
-                    H.c.valid_range == r.validity,
-                )
-            )
-    new_rows = [
-        {
-            "portfolio_node_tree_id": tree_id,
-            "parent_node_id": r.parent,
-            "child_node_id": r.child,
-            "child_sort_order": r.order,
-            "valid_range": r.validity,
-        }
-        for r in out
-        if r not in old_set
-    ]
-    if new_rows:
-        conn.execute(insert(H), new_rows)
+    _write_rows(conn, tree_id, rows, out)
 
     added = [c for c in desired if c not in current]
     removed = [c for c in current if c not in desired]
@@ -789,3 +803,135 @@ def save_hierarchy(
         "version": _fingerprint(final),
         "warnings": warnings,
     }
+
+
+
+def _node_labels(conn: Connection) -> dict[int, str]:
+    versions = _load_versions(conn, NODE)
+    codes = dict(conn.execute(select(NK.c.portfolio_node_id, NK.c.portfolio_node_code)).all())
+    return {
+        eid: f"'{vs[-1].attrs['portfolio_node_name']}' ({codes[eid]})" for eid, vs in versions.items() if eid in codes
+    }
+
+
+def _check_timeline(rows: list[HRow], span: Validity, label) -> None:
+    """Checks that the hierarchy is a valid tree on every date of `span`: each parent is in the
+    tree when its child is, and there are no cycles. The state only changes at row boundaries."""
+    start = span.lower or date.min
+    points = {start} | {p for p in _change_points(rows) if span.contains(p) and p > start}
+    for day in sorted(points):
+        parent_of = {r.child: r.parent for r in rows if r.validity.contains(day)}
+        shown = "the beginning" if day == date.min else str(day)
+        for child, parent in parent_of.items():
+            if parent is not None and parent not in parent_of:
+                raise InvalidInput(
+                    f"On {shown} node {label(child)} would be under {label(parent)}, "
+                    f"which is not in the tree then. Change the validity of that row first."
+                )
+        for begin in parent_of:
+            seen, node = set(), begin
+            while node is not None:
+                if node in seen:
+                    raise InvalidInput(f"On {shown} the hierarchy would contain a cycle (node {label(begin)}).")
+                seen.add(node)
+                node = parent_of.get(node)
+
+
+def set_row_validity(
+    conn: Connection,
+    tree_id: int,
+    child_node_id: int,
+    row_from: date | None,
+    row_until: date | None,
+    new_from: date | None,
+    new_until: date | None,
+    expected_version: str | None,
+    today: date,
+) -> dict:
+    """Changes the validity of one hierarchy row (a node's position in the tree for a period).
+
+    A row of the same node that is directly adjacent to the edited row is shortened if the
+    new period overlaps it; any other overlap is rejected. Rows are only moved in time, so
+    the parent and sort order stay as they are.
+    """
+    row = _validity(row_from, row_until)
+    new = _validity(new_from, new_until)
+    tree_versions_ = _versions_of(conn, TREE, tree_id)
+    rows = _tree_rows(conn, tree_id)
+    if expected_version is not None and expected_version != _fingerprint(rows):
+        raise Conflict("The tree hierarchy has been changed elsewhere since you opened it. Reload the tree.")
+    target = next((r for r in rows if r.child == child_node_id and r.validity == row), None)
+    if target is None:
+        raise NotFound(f"Hierarchy row of node {child_node_id} valid {_fmt_range(row)} not found in tree {tree_id}.")
+    labels = _node_labels(conn)
+    label = lambda eid: labels.get(eid, f"#{eid}")  # noqa: E731
+
+    old = target.validity
+    edited = replace(target, validity=new)
+    out: list[HRow] = []
+    adjusted: list[HRow] = []
+    for r in rows:
+        if r is target:
+            out.append(edited)
+            continue
+        if r.child != child_node_id or not _overlaps(r.validity, new):
+            out.append(r)
+            continue
+        # Overlap with another row of the same node: shorten a directly adjacent one.
+        try:
+            if r.validity.upper is not None and r.validity.upper == old.lower and new.lower is not None:
+                shortened = replace(r, validity=Validity(r.validity.lower, new.lower))
+            elif r.validity.lower is not None and r.validity.lower == old.upper and new.upper is not None:
+                shortened = replace(r, validity=Validity(new.upper, r.validity.upper))
+            else:
+                raise ValueError
+        except ValueError:
+            raise InvalidInput(
+                f"The new period {_fmt_range(new)} overlaps the row of the same node valid "
+                f"{_fmt_range(r.validity)}. A node can have only one position in a tree at a time."
+            ) from None
+        out.append(shortened)
+        adjusted.append(shortened)
+
+    affected = Validity(
+        None if old.lower is None or new.lower is None else min(old.lower, new.lower),
+        None if old.upper is None or new.upper is None else max(old.upper, new.upper),
+    )
+    _check_timeline(out, affected, label)
+
+    out = _merge_rows(out)
+    _write_rows(conn, tree_id, rows, out)
+
+    warnings = [f"Row valid {_fmt_range(a.validity)} of the same node was shortened." for a in adjusted]
+    # The earliest date on which the tree's state changes (None = from the beginning of time).
+    moved_bounds = []
+    if old.lower != new.lower:
+        moved_bounds.append(None if old.lower is None or new.lower is None else min(old.lower, new.lower))
+    if old.upper != new.upper:
+        moved_bounds.append(min(d for d in (old.upper, new.upper) if d is not None))
+    if None in moved_bounds or min(moved_bounds) < today:
+        warnings.append("The change is retroactive: it rewrites the history of the tree.")
+    tree_span = _lifespan(tree_versions_)
+    if not _covers(tree_span, new):
+        warnings.append(f"The tree itself is not valid for the whole period {_fmt_range(new)} "
+                        f"(tree lifespan {_fmt_range(tree_span)}).")
+    node_span = _lifespan(_versions_of(conn, NODE, child_node_id))
+    if not _covers(node_span, new):
+        warnings.append(f"Node {label(child_node_id)} is not valid for the whole period {_fmt_range(new)} "
+                        f"(node lifespan {_fmt_range(node_span)}).")
+
+    final = _tree_rows(conn, tree_id)
+    current = next((r for r in final if r.child == child_node_id and _covers(r.validity, new)), edited)
+    return {"row": _row_dict(current), "version": _fingerprint(final), "warnings": warnings}
+
+
+def _overlaps(a: Validity, b: Validity) -> bool:
+    return (a.upper is None or b.lower is None or b.lower < a.upper) and (
+        b.upper is None or a.lower is None or a.lower < b.upper
+    )
+
+
+def _covers(outer: Validity, inner: Validity) -> bool:
+    lower_ok = outer.lower is None or (inner.lower is not None and outer.lower <= inner.lower)
+    upper_ok = outer.upper is None or (inner.upper is not None and inner.upper <= outer.upper)
+    return lower_ok and upper_ok

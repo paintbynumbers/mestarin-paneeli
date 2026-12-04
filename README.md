@@ -79,6 +79,12 @@ The app has no authentication – put it behind your organization's SSO / revers
   that state from the date until the tree's next change date (planned changes are kept).
   Rows of nodes whose position did not change are left untouched. The editor lists the tree's
   change dates for navigation.
+* A node's position in a tree (one hierarchy row) gets its validity from the editor's date
+  and the tree's next change. Both ends can be set afterwards (📅 on a tree row, or
+  *Validity…* in the change history). The hierarchy must stay valid on every date: a child row
+  must fit inside the period its parent is in the tree, and there must be no cycles. If the new
+  period overlaps a directly adjacent row of the same node (its previous / next position),
+  that row is shortened; any other overlap is rejected.
 * Root nodes of a tree have `parent_node_id = NULL`. A node appears at most once per tree at
   any given date.
 * `portfolio_node_code` is the node's **business key** for linking it to other systems and the
@@ -113,6 +119,7 @@ Read endpoints take `?as_of=YYYY-MM-DD` (default today) and return the values va
 | GET/POST, GET/PUT/DELETE, … | `/api/trees…` | the same for trees (no code / tag) |
 | GET | `/api/trees/{id}/hierarchy?as_of=` | hierarchy on a date + `version`, `period_from/until`, `change_dates` |
 | PUT | `/api/trees/{id}/hierarchy` | save `{version, effective_from, items:[{child_node_id, parent_node_id, child_sort_order}]}` |
+| PUT | `/api/trees/{id}/hierarchy/row-validity` | change one row's validity `{version, child_node_id, row_valid_from, row_valid_until, valid_from, valid_until}` |
 | GET | `/api/trees/{id}/history` | all hierarchy rows |
 
 Interactive API docs: http://localhost:8000/docs

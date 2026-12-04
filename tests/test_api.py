@@ -362,3 +362,92 @@ def test_seed_data_has_branches_of_depth_2_to_4(clock):
         assert (names(-300)["EQ_DM_EUR"], names(0)["EQ_DM_EUR"]) == ("Europe", "Europe ex Nordics")
         assert (names(0)["ALT_HF"], names(30)["ALT_HF"]) == ("Hedge Funds", "Absolute Return")
         assert c.get(f"/api/trees/{trees['Risk Reporting']['id']}/versions").json()[0]["description"] == "Hierarchy for risk reports."
+
+
+# ------------------------------------------------------------ hierarchy row validity
+
+def put_hier(client, tree_id, items, day):
+    r = client.put(f"/api/trees/{tree_id}/hierarchy", json={"effective_from": day, "items": [
+        {"child_node_id": c, "parent_node_id": p, "child_sort_order": i + 1} for i, (c, p) in enumerate(items)]})
+    assert r.status_code == 200, r.text
+
+
+def rows_of(client, tree_id, node_id):
+    hist = client.get(f"/api/trees/{tree_id}/history").json()
+    return sorted(((r["valid_from"], r["valid_until"], r["parent_node_id"]) for r in hist if r["child_node_id"] == node_id),
+                  key=lambda r: r[0] or "")
+
+
+def set_validity(client, tree_id, node_id, row, new, **kw):
+    return client.put(f"/api/trees/{tree_id}/hierarchy/row-validity", json={
+        "child_node_id": node_id, "row_valid_from": row[0], "row_valid_until": row[1],
+        "valid_from": new[0], "valid_until": new[1], **kw})
+
+
+def test_row_validity_can_be_set_and_changed_later(client):
+    t = mk(client, "trees", "T")
+    a = mk(client, "nodes", "A")
+    put_hier(client, t["id"], [(a["id"], None)], "2026-06-01")
+    assert rows_of(client, t["id"], a["id"]) == [("2026-06-01", None, None)]
+    # set both ends
+    r = set_validity(client, t["id"], a["id"], ("2026-06-01", None), ("2026-03-01", "2026-12-01"))
+    assert r.status_code == 200, r.text
+    assert r.json()["row"]["valid_from"] == "2026-03-01" and r.json()["row"]["valid_until"] == "2026-12-01"
+    assert any("retroactive" in w for w in r.json()["warnings"])
+    assert rows_of(client, t["id"], a["id"]) == [("2026-03-01", "2026-12-01", None)]
+    # and change again later, back to open-ended (only the future end moves: not retroactive)
+    r = set_validity(client, t["id"], a["id"], ("2026-03-01", "2026-12-01"), ("2026-03-01", None))
+    assert r.status_code == 200 and rows_of(client, t["id"], a["id"]) == [("2026-03-01", None, None)]
+    assert not any("retroactive" in w for w in r.json()["warnings"])
+    # the hierarchy as of a date reflects it
+    h = client.get(f"/api/trees/{t['id']}/hierarchy", params={"as_of": "2026-04-01"}).json()
+    assert items_of(h) == [(a["id"], None, 1)]
+    # invalid ranges
+    assert set_validity(client, t["id"], a["id"], ("2026-03-01", None), ("2026-05-01", "2026-05-01")).status_code == 422
+
+
+def test_row_validity_keeps_parents_and_children_consistent(client):
+    t = mk(client, "trees", "T")
+    a, b = mk(client, "nodes", "A"), mk(client, "nodes", "B")
+    put_hier(client, t["id"], [(a["id"], None), (b["id"], a["id"])], "2026-06-01")
+    # the child cannot start before its parent is in the tree
+    r = set_validity(client, t["id"], b["id"], ("2026-06-01", None), ("2026-01-01", None))
+    assert r.status_code == 422 and "'A'" in r.json()["detail"]
+    # the parent cannot end while the child is still under it
+    r = set_validity(client, t["id"], a["id"], ("2026-06-01", None), ("2026-06-01", "2026-09-01"))
+    assert r.status_code == 422 and "'B'" in r.json()["detail"]
+    # ending the child first, then the parent, works
+    assert set_validity(client, t["id"], b["id"], ("2026-06-01", None), ("2026-06-01", "2026-09-01")).status_code == 200
+    assert set_validity(client, t["id"], a["id"], ("2026-06-01", None), ("2026-06-01", "2026-09-01")).status_code == 200
+    assert client.get(f"/api/trees/{t['id']}/hierarchy", params={"as_of": "2026-09-01"}).json()["items"] == []
+
+
+def test_row_validity_shortens_adjacent_row_and_rejects_other_overlaps(client):
+    t = mk(client, "trees", "T")
+    p, q, x = mk(client, "nodes", "P"), mk(client, "nodes", "Q"), mk(client, "nodes", "X")
+    put_hier(client, t["id"], [(p["id"], None), (q["id"], None), (x["id"], p["id"])], "2026-06-01")
+    put_hier(client, t["id"], [(p["id"], None), (q["id"], None), (x["id"], q["id"])], "2026-09-01")
+    assert rows_of(client, t["id"], x["id"]) == [("2026-06-01", "2026-09-01", p["id"]), ("2026-09-01", None, q["id"])]
+    # move the move date earlier: the previous position is shortened
+    r = set_validity(client, t["id"], x["id"], ("2026-09-01", None), ("2026-08-01", None))
+    assert r.status_code == 200 and any("shortened" in w for w in r.json()["warnings"])
+    assert rows_of(client, t["id"], x["id"]) == [("2026-06-01", "2026-08-01", p["id"]), ("2026-08-01", None, q["id"])]
+    # swallowing the whole previous row is not allowed
+    r = set_validity(client, t["id"], x["id"], ("2026-08-01", None), ("2026-05-01", None))
+    assert r.status_code == 422 and "overlaps" in r.json()["detail"]
+    # a gap is fine: the node is simply not in the tree in between
+    assert set_validity(client, t["id"], x["id"], ("2026-06-01", "2026-08-01"), ("2026-06-01", "2026-07-01")).status_code == 200
+    in_gap = client.get(f"/api/trees/{t['id']}/hierarchy", params={"as_of": "2026-07-15"}).json()
+    assert sorted(i["child_node_id"] for i in in_gap["items"]) == sorted([p["id"], q["id"]])
+
+
+def test_row_validity_not_found_and_optimistic_locking(client):
+    t = mk(client, "trees", "T")
+    a = mk(client, "nodes", "A")
+    put_hier(client, t["id"], [(a["id"], None)], "2026-06-01")
+    assert set_validity(client, t["id"], a["id"], ("2026-01-01", None), ("2026-02-01", None)).status_code == 404
+    r = set_validity(client, t["id"], a["id"], ("2026-06-01", None), ("2026-05-01", None), version="stale")
+    assert r.status_code == 409
+    version = client.get(f"/api/trees/{t['id']}/hierarchy").json()["version"]
+    r = set_validity(client, t["id"], a["id"], ("2026-06-01", None), ("2026-05-01", None), version=version)
+    assert r.status_code == 200 and r.json()["version"] != version
