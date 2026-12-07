@@ -1,0 +1,15 @@
+# Dataform project: turns the Portfolio Hierarchies events (the PostgreSQL `events` table,
+# replicated to BigQuery) into flat BigQuery tables. Fill in the placeholders below.
+dataformCoreVersion: 3.0.0
+defaultProject: your-gcp-project
+defaultLocation: EU
+defaultDataset: portfolio_hierarchies
+defaultAssertionDataset: portfolio_hierarchies_assertions
+
+vars:
+  # Where the replicated events table is in BigQuery
+  events_project: your-gcp-project
+  events_dataset: postgres_replica
+  events_table: events
+  # Only events written by the Portfolio Hierarchies app are used
+  event_source: portfolio-hierarchies

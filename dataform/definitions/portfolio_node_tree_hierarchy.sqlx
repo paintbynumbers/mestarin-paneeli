@@ -1,0 +1,81 @@
+config {
+  type: "table",
+  description: "Hierarchy rows: a node's position in a tree during [valid_from, valid_until), from the newest portfolio_node_tree_hierarchy event of each tree. Includes history and planned changes.",
+  columns: {
+    portfolio_node_tree_id: "Tree id (see portfolio_node_tree).",
+    parent_node_id: "Parent node id. NULL = root level of the tree.",
+    parent_node_code: "Business key of the parent node. NULL = root level.",
+    child_node_id: "Node id.",
+    child_node_code: "Business key of the node.",
+    child_sort_order: "Position among the siblings (1 = first).",
+    valid_from: "First day the node is in this position (inclusive). NULL = unbounded.",
+    valid_until: "Day the position ends (exclusive). NULL = unbounded.",
+    revision: "payload.rev of the event the row comes from.",
+    changed_at: "created_at of that event (last change of the tree's hierarchy).",
+  },
+  bigquery: {
+    clusterBy: ["portfolio_node_tree_id", "child_node_code"],
+  },
+  assertions: {
+    uniqueKey: ["portfolio_node_tree_id", "child_node_id", "valid_from"],
+    nonNull: ["portfolio_node_tree_id", "child_node_id", "child_node_code", "child_sort_order"],
+    rowConditions: [
+      "valid_from IS NULL OR valid_until IS NULL OR valid_from < valid_until",
+      "parent_node_id IS NULL OR parent_node_code IS NOT NULL",
+    ],
+  },
+}
+
+WITH hierarchy_events AS (
+  SELECT
+    SAFE_CAST(JSON_VALUE(payload, '$.id') AS INT64) AS tree_id,  -- payload.id is the tree id
+    SAFE_CAST(JSON_VALUE(payload, '$.rev') AS INT64) AS rev,
+    payload,
+    created_at
+  FROM ${ref(dataform.projectConfig.vars.events_table)}
+  WHERE source = '${dataform.projectConfig.vars.event_source}'
+    AND entity_type = 'portfolio_node_tree_hierarchy'
+),
+
+latest AS (
+  SELECT *
+  FROM hierarchy_events
+  WHERE tree_id IS NOT NULL
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY tree_id ORDER BY rev DESC) = 1
+),
+
+rows_ AS (
+  SELECT
+    l.tree_id,
+    SAFE_CAST(JSON_VALUE(r, '$.parent_node_id') AS INT64)   AS parent_node_id,
+    SAFE_CAST(JSON_VALUE(r, '$.child_node_id') AS INT64)    AS child_node_id,
+    SAFE_CAST(JSON_VALUE(r, '$.child_sort_order') AS INT64) AS child_sort_order,
+    SAFE_CAST(JSON_VALUE(r, '$.valid_from') AS DATE)        AS valid_from,
+    SAFE_CAST(JSON_VALUE(r, '$.valid_until') AS DATE)       AS valid_until,
+    l.rev,
+    l.created_at
+  FROM latest AS l
+  CROSS JOIN UNNEST(JSON_QUERY_ARRAY(l.payload, '$.rows')) AS r
+  WHERE NOT COALESCE(SAFE_CAST(JSON_VALUE(l.payload, '$.deleted') AS BOOL), FALSE)
+),
+
+codes AS (
+  -- The code is not versioned, so every version row of a node carries the same code.
+  SELECT DISTINCT portfolio_node_id, portfolio_node_code
+  FROM ${ref("portfolio_node")}
+)
+
+SELECT
+  h.tree_id                   AS portfolio_node_tree_id,
+  h.parent_node_id,
+  p.portfolio_node_code       AS parent_node_code,
+  h.child_node_id,
+  c.portfolio_node_code       AS child_node_code,
+  h.child_sort_order,
+  h.valid_from,
+  h.valid_until,
+  h.rev                       AS revision,
+  h.created_at                AS changed_at
+FROM rows_ AS h
+LEFT JOIN codes AS c ON c.portfolio_node_id = h.child_node_id
+LEFT JOIN codes AS p ON p.portfolio_node_id = h.parent_node_id

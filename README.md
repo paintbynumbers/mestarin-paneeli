@@ -67,6 +67,9 @@ history stays in the table. The current state of an entity is its event with the
 * [schema/postgresql.sql](schema/postgresql.sql) documents the payloads and has data warehouse
   queries that flatten the current state into rows (node versions, tree versions, hierarchy rows
   with parent / child codes), plus an optional index for large tables.
+* [dataform/](dataform/README.md) has Dataform SQLX models that build the BigQuery tables
+  `portfolio_node`, `portfolio_node_tree` and `portfolio_node_tree_hierarchy` from the events
+  replicated to BigQuery (one model per table).
 
 The app has no authentication – put it behind your organization's SSO / reverse proxy.
 
