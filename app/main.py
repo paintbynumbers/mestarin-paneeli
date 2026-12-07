@@ -82,12 +82,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if settings.create_schema:
-            database.create_schema()
+        database.prepare()
         if settings.seed_demo_data:
             from .seed import seed_if_empty
 
-            with database.transaction() as conn:
+            with database.transaction(write=True) as conn:
                 seed_if_empty(conn, today())
         yield
         database.dispose()
@@ -103,6 +102,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         would run its setup and teardown on different threads.
         """
         with database.transaction() as c:
+            return fn(c, *args)
+
+    def wtx(fn, *args):
+        """Like tx, for changes: writers are serialized, so checks see the latest state."""
+        with database.transaction(write=True) as c:
             return fn(c, *args)
 
     @app.exception_handler(repo.NotFound)
@@ -134,7 +138,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/nodes", status_code=201)
     def create_node(body: NodeCreate):
-        return tx(repo.create_node, body.model_dump(), today())
+        return wtx(repo.create_node, body.model_dump(), today())
 
     @app.get("/api/nodes/{node_id}")
     def get_node(node_id: int, as_of: date | None = None):
@@ -142,11 +146,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.put("/api/nodes/{node_id}")
     def update_node(node_id: int, body: NodeChange):
-        return tx(repo.update_node, node_id, body.model_dump(), today())
+        return wtx(repo.update_node, node_id, body.model_dump(), today())
 
     @app.put("/api/nodes/{node_id}/lifespan")
     def set_node_lifespan(node_id: int, body: LifespanIn, as_of: date | None = None):
-        return tx(repo.set_node_lifespan, node_id, body.model_dump(), as_of or today())
+        return wtx(repo.set_node_lifespan, node_id, body.model_dump(), as_of or today())
 
     @app.get("/api/nodes/{node_id}/versions")
     def node_versions(node_id: int):
@@ -154,11 +158,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.delete("/api/nodes/{node_id}/versions/{day}")
     def delete_node_version(node_id: int, day: date, as_of: date | None = None):
-        return tx(repo.delete_node_version, node_id, day, as_of or today())
+        return wtx(repo.delete_node_version, node_id, day, as_of or today())
 
     @app.delete("/api/nodes/{node_id}", status_code=204)
     def delete_node(node_id: int):
-        tx(repo.delete_node, node_id)
+        wtx(repo.delete_node, node_id)
 
     @app.get("/api/nodes/{node_id}/usage")
     def node_usage(node_id: int, as_of: date | None = None):
@@ -171,7 +175,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/trees", status_code=201)
     def create_tree(body: TreeCreate):
-        return tx(repo.create_tree, body.model_dump(), today())
+        return wtx(repo.create_tree, body.model_dump(), today())
 
     @app.get("/api/trees/{tree_id}")
     def get_tree(tree_id: int, as_of: date | None = None):
@@ -179,11 +183,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.put("/api/trees/{tree_id}")
     def update_tree(tree_id: int, body: TreeChange):
-        return tx(repo.update_tree, tree_id, body.model_dump(), today())
+        return wtx(repo.update_tree, tree_id, body.model_dump(), today())
 
     @app.put("/api/trees/{tree_id}/lifespan")
     def set_tree_lifespan(tree_id: int, body: LifespanIn, as_of: date | None = None):
-        return tx(repo.set_tree_lifespan, tree_id, body.model_dump(), as_of or today())
+        return wtx(repo.set_tree_lifespan, tree_id, body.model_dump(), as_of or today())
 
     @app.get("/api/trees/{tree_id}/versions")
     def tree_versions(tree_id: int):
@@ -191,11 +195,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.delete("/api/trees/{tree_id}/versions/{day}")
     def delete_tree_version(tree_id: int, day: date, as_of: date | None = None):
-        return tx(repo.delete_tree_version, tree_id, day, as_of or today())
+        return wtx(repo.delete_tree_version, tree_id, day, as_of or today())
 
     @app.delete("/api/trees/{tree_id}", status_code=204)
     def delete_tree(tree_id: int):
-        tx(repo.delete_tree, tree_id)
+        wtx(repo.delete_tree, tree_id)
 
     # ------------------------------------------------------------ hierarchy
     @app.get("/api/trees/{tree_id}/hierarchy")
@@ -207,11 +211,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def save_hierarchy(tree_id: int, body: HierarchyIn):
         t = today()
         items = [repo.HierarchyItem(i.child_node_id, i.parent_node_id, i.child_sort_order) for i in body.items]
-        return tx(repo.save_hierarchy, tree_id, items, body.version, body.effective_from or t, t)
+        return wtx(repo.save_hierarchy, tree_id, items, body.version, body.effective_from or t, t)
 
     @app.put("/api/trees/{tree_id}/hierarchy/row-validity")
     def set_row_validity(tree_id: int, body: RowValidityIn):
-        return tx(
+        return wtx(
             repo.set_row_validity, tree_id, body.child_node_id, body.row_valid_from, body.row_valid_until,
             body.valid_from, body.valid_until, body.version, today(),
         )

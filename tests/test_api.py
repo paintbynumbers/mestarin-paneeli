@@ -3,15 +3,17 @@ from datetime import date, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 
 from app import main
 from app.config import Settings, IN_MEMORY_URL
-from app.ranges import Validity, sqlite_range_contains
+from app import db as store
+from app.ranges import Validity
 
 
 def make_settings(seed: bool) -> Settings:
     return Settings(
-        database_url=IN_MEMORY_URL, db_schema=None, create_schema=True,
+        database_url=IN_MEMORY_URL, db_schema=None,
         seed_demo_data=seed, pool_size=1, echo=False,
     )
 
@@ -46,19 +48,71 @@ def items_of(h):
 
 # ------------------------------------------------------------ ranges
 
-def test_validity_text_roundtrip():
+def test_validity_json_roundtrip():
     v = Validity(date(2024, 1, 1), None)
     assert v.to_text() == "[2024-01-01,)"
-    assert Validity.from_text(v.to_text()) == v
-    assert Validity.from_text("[,2025-01-01)") == Validity(None, date(2025, 1, 1))
+    assert v.to_json() == {"valid_from": "2024-01-01", "valid_until": None}
+    assert Validity.from_json(v.to_json()) == v
+    assert Validity.from_json({"valid_from": None, "valid_until": "2025-01-01"}) == Validity(None, date(2025, 1, 1))
     with pytest.raises(ValueError):
         Validity(date(2025, 1, 1), date(2025, 1, 1))
 
 
-def test_sqlite_range_contains():
-    assert sqlite_range_contains("[2024-01-01,2025-01-01)", "2024-01-01") == 1
-    assert sqlite_range_contains("[2024-01-01,2025-01-01)", "2025-01-01") == 0
-    assert sqlite_range_contains("[,)", "1900-01-01") == 1
+# ------------------------------------------------------------ event store
+
+def all_events(client):
+    with client.app.state.db.transaction() as conn:
+        return [dict(r) for r in conn.execute(store.events.select().order_by(text("rowid"))).mappings()]
+
+
+def test_changes_are_appended_as_snapshot_events(client):
+    n = mk(client, "nodes", "A", code="A1")
+    client.put(f"/api/nodes/{n['id']}", json={"name": "A renamed", "code": "A2", "effective_from": "2026-09-01"})
+    evs = [e for e in all_events(client) if e["entity_type"] == "portfolio_node"]
+    # one event per change (code change + new version), nothing updated in place
+    assert [e["payload"]["rev"] for e in evs] == [1, 2, 3]
+    assert all(e["source"] == "portfolio-hierarchies" and e["schema_version"] == 1 for e in evs)
+    assert evs[0]["payload"] == {"id": n["id"], "rev": 1, "code": "A1", "versions": [
+        {"valid_from": None, "valid_until": None, "name": "A", "description": None, "tag": None}]}
+    last = evs[-1]["payload"]
+    assert last["code"] == "A2" and [v["name"] for v in last["versions"]] == ["A", "A renamed"]
+    # deleting appends a tombstone; the id is not reused
+    assert client.delete(f"/api/nodes/{n['id']}").status_code == 204
+    assert all_events(client)[-1]["payload"] == {"id": n["id"], "rev": 4, "deleted": True}
+    assert client.get(f"/api/nodes/{n['id']}").status_code == 404
+    assert client.get("/api/nodes").json() == []
+    assert mk(client, "nodes", "B", code="A1")["id"] == n["id"] + 1  # the code is free again
+
+
+def test_hierarchy_and_tree_deletion_events(client):
+    t = mk(client, "trees", "T")
+    a = mk(client, "nodes", "A")
+    client.put(f"/api/trees/{t['id']}/hierarchy", json={"effective_from": "2026-06-01",
+               "items": [{"child_node_id": a["id"], "child_sort_order": 1}]})
+    h = [e["payload"] for e in all_events(client) if e["entity_type"] == "portfolio_node_tree_hierarchy"]
+    assert h == [{"id": t["id"], "rev": 1, "rows": [{"child_node_id": a["id"], "parent_node_id": None,
+                                                     "child_sort_order": 1, "valid_from": "2026-06-01", "valid_until": None}]}]
+    # saving the same state again appends nothing
+    client.put(f"/api/trees/{t['id']}/hierarchy", json={"effective_from": "2026-06-01",
+               "items": [{"child_node_id": a["id"], "child_sort_order": 1}]})
+    assert sum(e["entity_type"] == "portfolio_node_tree_hierarchy" for e in all_events(client)) == 1
+    assert client.delete(f"/api/trees/{t['id']}").status_code == 204
+    tail = [(e["entity_type"], e["payload"]) for e in all_events(client)[-2:]]
+    assert tail == [("portfolio_node_tree_hierarchy", {"id": t["id"], "rev": 2, "deleted": True}),
+                    ("portfolio_node_tree", {"id": t["id"], "rev": 2, "deleted": True})]
+    assert client.get("/api/nodes").json()[0]["tree_count"] == 0
+    assert client.delete(f"/api/nodes/{a['id']}").status_code == 204  # no longer used
+
+
+def test_events_of_other_sources_and_types_are_ignored(client):
+    with client.app.state.db.transaction(write=True) as conn:
+        conn.execute(store.events.insert(), [
+            {"entity_type": "order", "source": "shop", "payload": {"id": 1, "rev": 1, "total": 5}},
+            {"entity_type": "portfolio_node", "source": "someone-else",
+             "payload": {"id": 1, "rev": 9, "code": "X", "versions": []}},
+        ])
+    assert client.get("/api/nodes").json() == []
+    assert mk(client, "nodes", "Mine", code="X")["id"] == 1
 
 
 # ------------------------------------------------------------ nodes & trees

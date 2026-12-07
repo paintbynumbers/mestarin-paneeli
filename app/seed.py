@@ -35,13 +35,10 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from sqlalchemy import Connection, func, insert, select
+from sqlalchemy import Connection
 
-from .db import portfolio_node as N
-from .db import portfolio_node_key as NK
-from .db import portfolio_node_tree as T
-from .db import portfolio_node_tree_key as TK
-from .db import portfolio_node_tree_hierarchy as H
+from . import db as store
+from .db import HIERARCHY_EVENT, NODE_EVENT, TREE_EVENT
 from .ranges import Validity
 
 # (child, parent) in display order
@@ -162,11 +159,11 @@ NODE_CODES = {
 # Node versions: name -> (days from today, values). EARLIER_VALUES apply before that day,
 # PLANNED_VALUES from that day on; otherwise the node has the values from NODE_INFO.
 EARLIER_VALUES = {
-    "Europe ex Nordics": (-200, {"portfolio_node_name": "Europe", "description": "European equities."}),
+    "Europe ex Nordics": (-200, {"name": "Europe", "description": "European equities."}),
     "Emerging Markets": (-30, {"description": "Emerging market equities."}),
 }
 PLANNED_VALUES = {
-    "Hedge Funds": (30, {"portfolio_node_name": "Absolute Return",
+    "Hedge Funds": (30, {"name": "Absolute Return",
                          "description": "Absolute return strategies, including hedge funds."}),
 }
 
@@ -177,25 +174,24 @@ TREE_INFO = {
 }
 
 
-def _rows(tree_id: int, edges, ids: dict[str, int], validity: Validity) -> list[dict]:
+def _rows(edges, ids: dict[str, int], validity: Validity) -> list[dict]:
     order: dict[str | None, int] = {}
     rows = []
     for child, parent in edges:
         order[parent] = order.get(parent, 0) + 1
         rows.append(
             {
-                "portfolio_node_tree_id": tree_id,
-                "parent_node_id": ids[parent] if parent else None,
                 "child_node_id": ids[child],
+                "parent_node_id": ids[parent] if parent else None,
                 "child_sort_order": order[parent],
-                "valid_range": validity,
+                **validity.to_json(),
             }
         )
     return rows
 
 
 def seed_if_empty(conn: Connection, today: date) -> None:
-    if conn.execute(select(func.count()).select_from(NK)).scalar_one():
+    if store.has_any(conn, NODE_EVENT) or store.has_any(conn, TREE_EVENT):
         return
     start = today - timedelta(days=365)
     retired_on = today - timedelta(days=90)
@@ -203,11 +199,9 @@ def seed_if_empty(conn: Connection, today: date) -> None:
     forever = Validity(start, None)
 
     def add_node(name: str, span: Validity) -> int:
-        node_id = conn.execute(
-            insert(NK).values(portfolio_node_code=NODE_CODES[name]).returning(NK.c.portfolio_node_id)
-        ).scalar_one()
+        node_id = store.next_id(conn, NODE_EVENT)
         tag, description = NODE_INFO.get(name, (None, None))
-        values = {"portfolio_node_name": name, "tag": tag, "description": description}
+        values = {"name": name, "description": description, "tag": tag}
         versions = [(span.lower, span.upper, values)]
         if name in EARLIER_VALUES:
             days, earlier = EARLIER_VALUES[name]
@@ -217,26 +211,20 @@ def seed_if_empty(conn: Connection, today: date) -> None:
             days, later = PLANNED_VALUES[name]
             switch = today + timedelta(days=days)
             versions = [(span.lower, switch, values), (switch, span.upper, {**values, **later})]
-        conn.execute(
-            insert(N),
-            [{"portfolio_node_id": node_id, "valid_range": Validity(lo, hi), **v} for lo, hi, v in versions],
-        )
+        store.append(conn, NODE_EVENT, {"id": node_id, "code": NODE_CODES[name], "versions": [
+            {**Validity(lo, hi).to_json(), **v} for lo, hi, v in versions
+        ]})
         return node_id
 
     def add_tree(name: str, span: Validity, earlier_description: tuple[int, str] | None = None) -> int:
-        tree_id = conn.execute(insert(TK).values().returning(TK.c.portfolio_node_tree_id)).scalar_one()
+        tree_id = store.next_id(conn, TREE_EVENT)
         versions = [(span.lower, span.upper, TREE_INFO.get(name))]
         if earlier_description:
             switch = today + timedelta(days=earlier_description[0])
             versions = [(span.lower, switch, earlier_description[1]), (switch, span.upper, TREE_INFO.get(name))]
-        conn.execute(
-            insert(T),
-            [
-                {"portfolio_node_tree_id": tree_id, "portfolio_node_tree_name": name,
-                 "valid_range": Validity(lo, hi), "description": d}
-                for lo, hi, d in versions
-            ],
-        )
+        store.append(conn, TREE_EVENT, {"id": tree_id, "versions": [
+            {**Validity(lo, hi).to_json(), "name": name, "description": d} for lo, hi, d in versions
+        ]})
         return tree_id
 
     ids: dict[str, int] = {}
@@ -248,31 +236,18 @@ def seed_if_empty(conn: Connection, today: date) -> None:
     ids[retired_name] = add_node(retired_name, Validity(start, retired_on))
 
     portfolio_id = add_tree("Investment Portfolio", forever)
-    conn.execute(insert(H), _rows(portfolio_id, PORTFOLIO_TREE, ids, forever))
+    rows = _rows(PORTFOLIO_TREE, ids, forever)
     # History: Frontier Markets was the last child of Emerging Markets until it was retired.
     em_children = sum(1 for _, p in PORTFOLIO_TREE if p == retired_parent)
-    conn.execute(
-        insert(H).values(
-            portfolio_node_tree_id=portfolio_id,
-            parent_node_id=ids[retired_parent],
-            child_node_id=ids[retired_name],
-            child_sort_order=em_children + 1,
-            valid_range=Validity(start, retired_on),
-        )
-    )
+    rows.append({"child_node_id": ids[retired_name], "parent_node_id": ids[retired_parent],
+                 "child_sort_order": em_children + 1, **Validity(start, retired_on).to_json()})
     # Planned change: Infrastructure becomes the last child of Alternatives.
     alt_children = sum(1 for _, p in PORTFOLIO_TREE if p == "Alternatives")
-    conn.execute(
-        insert(H).values(
-            portfolio_node_tree_id=portfolio_id,
-            parent_node_id=ids["Alternatives"],
-            child_node_id=ids["Infrastructure"],
-            child_sort_order=alt_children + 1,
-            valid_range=Validity(planned_on, None),
-        )
-    )
+    rows.append({"child_node_id": ids["Infrastructure"], "parent_node_id": ids["Alternatives"],
+                 "child_sort_order": alt_children + 1, **Validity(planned_on, None).to_json()})
+    store.append(conn, HIERARCHY_EVENT, {"id": portfolio_id, "rows": rows})
 
     risk_id = add_tree("Risk Reporting", forever, (-60, "Hierarchy for risk reports."))
-    conn.execute(insert(H), _rows(risk_id, RISK_TREE, ids, forever))
+    store.append(conn, HIERARCHY_EVENT, {"id": risk_id, "rows": _rows(RISK_TREE, ids, forever)})
 
     add_tree("New Empty Tree", Validity(today, None))

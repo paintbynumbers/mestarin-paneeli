@@ -2,7 +2,7 @@
 
 Time model (see also app/db.py):
 
-* A node or tree is an entity (`*_key` table) with a time series of versions. Each
+* A node or tree is an entity (an id, for nodes also a code) with a time series of versions. Each
   version holds the attribute values for a half-open period [from, until). Versions
   are contiguous and never overlap; the first version's start and the last version's
   end form the entity's lifespan.
@@ -14,6 +14,9 @@ Time model (see also app/db.py):
 * Hierarchy changes work the same way for the tree's state as of D: the state valid
   on D is replaced for the period [D, next change of the tree).
 * Adjacent versions with identical values are merged automatically.
+
+Storage (see app/db.py): every write appends a snapshot event of the changed entity to the
+`events` table; reads use the newest snapshot of each entity.
 """
 
 from __future__ import annotations
@@ -24,14 +27,10 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date
 
-from sqlalchemy import Connection, Table, delete, func, insert, select, update
+from sqlalchemy import Connection
 
-from .db import CODE_MAX, CODE_PATTERN, DESCRIPTION_MAX, TAG_MAX
-from .db import portfolio_node as N
-from .db import portfolio_node_key as NK
-from .db import portfolio_node_tree as T
-from .db import portfolio_node_tree_hierarchy as H
-from .db import portfolio_node_tree_key as TK
+from . import db as store
+from .db import CODE_MAX, CODE_PATTERN, DESCRIPTION_MAX, HIERARCHY_EVENT, NODE_EVENT, TAG_MAX, TREE_EVENT
 from .ranges import Validity
 
 
@@ -99,10 +98,8 @@ def _fmt_range(v: Validity) -> str:
 @dataclass(frozen=True)
 class Kind:
     label: str
-    key: Table
-    ver: Table
-    id: str
-    attrs: tuple[str, ...]  # version columns (besides id and valid_range)
+    event: str  # entity_type of the entity's events
+    attrs: tuple[str, ...]  # internal names of the versioned values
     api_names: tuple[str, ...]  # matching field names in the API
 
     def clean(self, data: dict) -> dict:
@@ -120,9 +117,9 @@ class Kind:
         return {field: attrs[col] for col, field in zip(self.attrs, self.api_names)}
 
 
-NODE = Kind("Node", NK, N, "portfolio_node_id",
+NODE = Kind("Node", NODE_EVENT,
             ("portfolio_node_name", "description", "tag"), ("name", "description", "tag"))
-TREE = Kind("Tree", TK, T, "portfolio_node_tree_id",
+TREE = Kind("Tree", TREE_EVENT,
             ("portfolio_node_tree_name", "description"), ("name", "description"))
 
 
@@ -139,16 +136,28 @@ def _sort_key(v: Validity) -> date:
     return v.lower or date.min
 
 
+def _doc(conn: Connection, kind: Kind, eid: int) -> dict:
+    """The current snapshot of the entity (raises NotFound)."""
+    doc = store.latest(conn, kind.event, eid).get(eid)
+    if doc is None:
+        raise NotFound(f"{kind.label} {eid} not found.")
+    return doc
+
+
+def _versions_from(kind: Kind, doc: dict) -> list[Version]:
+    versions = [
+        Version(Validity.from_json(v), {a: v.get(f) for a, f in zip(kind.attrs, kind.api_names)})
+        for v in doc["versions"]
+    ]
+    return sorted(versions, key=lambda v: _sort_key(v.validity))
+
+
+def _versions_json(kind: Kind, versions: list[Version]) -> list[dict]:
+    return [{**v.validity.to_json(), **kind.to_api(v.attrs)} for v in versions]
+
+
 def _load_versions(conn: Connection, kind: Kind, eid: int | None = None) -> dict[int, list[Version]]:
-    q = select(kind.ver)
-    if eid is not None:
-        q = q.where(kind.ver.c[kind.id] == eid)
-    out: dict[int, list[Version]] = defaultdict(list)
-    for r in conn.execute(q).mappings():
-        out[r[kind.id]].append(Version(r["valid_range"], {a: r[a] for a in kind.attrs}))
-    for versions in out.values():
-        versions.sort(key=lambda v: _sort_key(v.validity))
-    return out
+    return {i: _versions_from(kind, d) for i, d in store.latest(conn, kind.event, eid).items()}
 
 
 def _versions_of(conn: Connection, kind: Kind, eid: int) -> list[Version]:
@@ -170,20 +179,10 @@ def _merge(versions: list[Version]) -> list[Version]:
 
 
 def _write_versions(conn: Connection, kind: Kind, eid: int, old: list[Version], new: list[Version]) -> None:
-    """Writes only the difference between the old and new version lists."""
-    def key(v: Version):
-        return (v.validity, tuple(v.attrs[a] for a in kind.attrs))
-
-    old_keys = {key(v) for v in old}
-    new_keys = {key(v) for v in new}
-    for v in old:
-        if key(v) not in new_keys:
-            conn.execute(
-                delete(kind.ver).where(kind.ver.c[kind.id] == eid, kind.ver.c.valid_range == v.validity)
-            )
-    rows = [{kind.id: eid, "valid_range": v.validity, **v.attrs} for v in new if key(v) not in old_keys]
-    if rows:
-        conn.execute(insert(kind.ver), rows)
+    """Appends a new snapshot of the entity if its versions changed."""
+    if old == new:
+        return
+    store.append(conn, kind.event, {**_doc(conn, kind, eid), "versions": _versions_json(kind, new)})
 
 
 def _lifespan(versions: list[Version]) -> Validity:
@@ -311,32 +310,34 @@ def _modify(conn: Connection, kind: Kind, eid: int, fn) -> tuple[list[Version], 
 
 
 def _create_entity(conn: Connection, kind: Kind, key_values: dict, attrs: dict, span: Validity) -> int:
-    if kind is NODE:
-        eid = conn.execute(insert(NK).values(**key_values).returning(NK.c.portfolio_node_id)).scalar_one()
-    else:
-        eid = conn.execute(insert(TK).values(**key_values).returning(TK.c.portfolio_node_tree_id)).scalar_one()
-    conn.execute(insert(kind.ver).values(**{kind.id: eid, "valid_range": span, **attrs}))
+    eid = store.next_id(conn, kind.event)
+    store.append(conn, kind.event, {"id": eid, **key_values, "versions": _versions_json(kind, [Version(span, attrs)])})
     return eid
 
 
 # ---------------------------------------------------------------- nodes
 
 
+def _all_rows(conn: Connection) -> list[tuple[int, HRow]]:
+    """(tree id, row) for every hierarchy row of every tree, including history."""
+    return [
+        (tree_id, row)
+        for tree_id, doc in store.latest(conn, HIERARCHY_EVENT).items()
+        for row in _rows_from(doc)
+    ]
+
+
 def _used_node_ids(conn: Connection, node_id: int | None = None) -> set[int]:
     """Ids of nodes referenced by any hierarchy row (as child or parent, including history)."""
-    children = select(H.c.child_node_id.label("id"))
-    parents = select(H.c.parent_node_id.label("id")).where(H.c.parent_node_id.is_not(None))
-    if node_id is not None:
-        children = children.where(H.c.child_node_id == node_id)
-        parents = parents.where(H.c.parent_node_id == node_id)
-    return set(conn.execute(children.union(parents)).scalars())
+    used = {n for _, r in _all_rows(conn) for n in (r.child, r.parent) if n is not None}
+    return used if node_id is None else used & {node_id}
 
 
 def _tree_counts_at(conn: Connection, as_of: date) -> dict[int, int]:
     counts: dict[int, set[int]] = defaultdict(set)
-    for tree_id, child, v in conn.execute(select(H.c.portfolio_node_tree_id, H.c.child_node_id, H.c.valid_range)):
-        if v.contains(as_of):
-            counts[child].add(tree_id)
+    for tree_id, r in _all_rows(conn):
+        if r.validity.contains(as_of):
+            counts[r.child].add(tree_id)
     return {k: len(v) for k, v in counts.items()}
 
 
@@ -349,25 +350,19 @@ def _node_dict(eid: int, code: str, versions: list[Version], as_of: date, tree_c
 
 
 def list_nodes(conn: Connection, as_of: date) -> list[dict]:
-    versions = _load_versions(conn, NODE)
-    codes = dict(conn.execute(select(NK.c.portfolio_node_id, NK.c.portfolio_node_code)).all())
     usage = _tree_counts_at(conn, as_of)
     out = [
-        _node_dict(eid, codes[eid], versions[eid], as_of, usage.get(eid, 0))
-        for eid in codes
-        if eid in versions
+        _node_dict(eid, doc["code"], _versions_from(NODE, doc), as_of, usage.get(eid, 0))
+        for eid, doc in store.latest(conn, NODE_EVENT).items()
     ]
     out.sort(key=lambda n: (n["name"].lower(), n["id"]))
     return out
 
 
 def get_node(conn: Connection, node_id: int, as_of: date) -> dict:
-    code = conn.execute(select(NK.c.portfolio_node_code).where(NK.c.portfolio_node_id == node_id)).scalar()
-    if code is None:
-        raise NotFound(f"Node {node_id} not found.")
-    versions = _versions_of(conn, NODE, node_id)
+    doc = _doc(conn, NODE, node_id)
     usage = _tree_counts_at(conn, as_of).get(node_id, 0)
-    return _node_dict(node_id, code, versions, as_of, usage)
+    return _node_dict(node_id, doc["code"], _versions_from(NODE, doc), as_of, usage)
 
 
 def node_versions(conn: Connection, node_id: int, today: date) -> list[dict]:
@@ -375,12 +370,10 @@ def node_versions(conn: Connection, node_id: int, today: date) -> list[dict]:
 
 
 def _ensure_code_unique(conn: Connection, code: str, node_id: int | None = None) -> None:
-    query = select(NK.c.portfolio_node_id).where(func.upper(NK.c.portfolio_node_code) == code.upper())
-    if node_id is not None:
-        query = query.where(NK.c.portfolio_node_id != node_id)
-    other = conn.execute(query).scalar()
-    if other is not None:
-        versions = _load_versions(conn, NODE, other).get(other)
+    for other, doc in store.latest(conn, NODE_EVENT).items():
+        if other == node_id or doc["code"].upper() != code.upper():
+            continue
+        versions = _versions_from(NODE, doc)
         name = versions[-1].attrs["portfolio_node_name"] if versions else "?"
         raise Conflict(
             f"Code '{code}' is already used by node '{name}' (#{other}). "
@@ -392,13 +385,11 @@ def _set_code(conn: Connection, node_id: int, code: str | None) -> None:
     if code is None:
         return
     code = _clean_code(code)
-    current = conn.execute(select(NK.c.portfolio_node_code).where(NK.c.portfolio_node_id == node_id)).scalar()
-    if current is None:
-        raise NotFound(f"Node {node_id} not found.")
-    if code == current:
+    doc = _doc(conn, NODE, node_id)
+    if code == doc["code"]:
         return
     _ensure_code_unique(conn, code, node_id)
-    conn.execute(update(NK).where(NK.c.portfolio_node_id == node_id).values(portfolio_node_code=code))
+    store.append(conn, NODE_EVENT, {**doc, "code": code})
 
 
 def create_node(conn: Connection, data: dict, as_of: date) -> dict:
@@ -406,7 +397,7 @@ def create_node(conn: Connection, data: dict, as_of: date) -> dict:
     attrs = NODE.clean(data)
     span = _validity(data.get("valid_from"), data.get("valid_until"))
     _ensure_code_unique(conn, code)
-    eid = _create_entity(conn, NODE, {"portfolio_node_code": code}, attrs, span)
+    eid = _create_entity(conn, NODE, {"code": code}, attrs, span)
     return get_node(conn, eid, span.lower or as_of)
 
 
@@ -430,11 +421,7 @@ def _usage_outside(conn: Connection, node_id: int, span: Validity, as_of: date) 
     """Hierarchy rows of the node that fall (partly) outside the node's lifespan."""
     trees = _tree_names(conn, as_of)
     out = []
-    rows = conn.execute(
-        select(H.c.portfolio_node_tree_id, H.c.valid_range).where(
-            (H.c.child_node_id == node_id) | (H.c.parent_node_id == node_id)
-        )
-    ).all()
+    rows = [(t, r.validity) for t, r in _all_rows(conn) if node_id in (r.child, r.parent)]
     for tree_id, v in rows:
         starts_before = span.lower is not None and (v.lower is None or v.lower < span.lower)
         ends_after = span.upper is not None and (v.upper is None or v.upper > span.upper)
@@ -463,22 +450,14 @@ def delete_node(conn: Connection, node_id: int) -> None:
             "The node is used in tree hierarchies (including history), so it cannot be deleted. "
             "End its lifespan instead."
         )
-    conn.execute(delete(N).where(N.c.portfolio_node_id == node_id))
-    res = conn.execute(delete(NK).where(NK.c.portfolio_node_id == node_id))
-    if res.rowcount == 0:
-        raise NotFound(f"Node {node_id} not found.")
+    _doc(conn, NODE, node_id)
+    store.append(conn, NODE_EVENT, {"id": node_id, "deleted": True})
 
 
 def node_usage(conn: Connection, node_id: int, as_of: date) -> list[dict]:
     get_node(conn, node_id, as_of)
     names = _tree_names(conn, as_of)
-    tree_ids = {
-        tree_id
-        for tree_id, v in conn.execute(
-            select(H.c.portfolio_node_tree_id, H.c.valid_range).where(H.c.child_node_id == node_id)
-        )
-        if v.contains(as_of)
-    }
+    tree_ids = {t for t, r in _all_rows(conn) if r.child == node_id and r.validity.contains(as_of)}
     return sorted(({"id": t, "name": names.get(t, f"#{t}")} for t in tree_ids), key=lambda t: t["name"].lower())
 
 
@@ -494,8 +473,8 @@ def _tree_names(conn: Connection, as_of: date) -> dict[int, str]:
 
 def _node_counts_at(conn: Connection, as_of: date) -> dict[int, int]:
     counts: dict[int, int] = defaultdict(int)
-    for tree_id, v in conn.execute(select(H.c.portfolio_node_tree_id, H.c.valid_range)):
-        if v.contains(as_of):
+    for tree_id, r in _all_rows(conn):
+        if r.validity.contains(as_of):
             counts[tree_id] += 1
     return counts
 
@@ -548,11 +527,10 @@ def delete_tree_version(conn: Connection, tree_id: int, day: date, as_of: date) 
 
 
 def delete_tree(conn: Connection, tree_id: int) -> None:
-    conn.execute(delete(H).where(H.c.portfolio_node_tree_id == tree_id))
-    conn.execute(delete(T).where(T.c.portfolio_node_tree_id == tree_id))
-    res = conn.execute(delete(TK).where(TK.c.portfolio_node_tree_id == tree_id))
-    if res.rowcount == 0:
-        raise NotFound(f"Tree {tree_id} not found.")
+    _doc(conn, TREE, tree_id)
+    if _tree_rows(conn, tree_id):
+        store.append(conn, HIERARCHY_EVENT, {"id": tree_id, "deleted": True})
+    store.append(conn, TREE_EVENT, {"id": tree_id, "deleted": True})
 
 
 # ---------------------------------------------------------------- hierarchy
@@ -570,11 +548,16 @@ class HRow:
         return (self.parent, self.order)
 
 
-def _tree_rows(conn: Connection, tree_id: int) -> list[HRow]:
+def _rows_from(doc: dict) -> list[HRow]:
     return [
-        HRow(r.child_node_id, r.parent_node_id, r.child_sort_order, r.valid_range)
-        for r in conn.execute(select(H).where(H.c.portfolio_node_tree_id == tree_id))
+        HRow(r["child_node_id"], r["parent_node_id"], r["child_sort_order"], Validity.from_json(r))
+        for r in doc["rows"]
     ]
+
+
+def _tree_rows(conn: Connection, tree_id: int) -> list[HRow]:
+    doc = store.latest(conn, HIERARCHY_EVENT, tree_id).get(tree_id)
+    return _rows_from(doc) if doc else []
 
 
 def _fingerprint(rows: list[HRow]) -> str:
@@ -614,30 +597,14 @@ def _merge_rows(rows: list[HRow]) -> list[HRow]:
 
 
 def _write_rows(conn: Connection, tree_id: int, old: list[HRow], new: list[HRow]) -> None:
-    """Writes the difference between the tree's old and new hierarchy rows."""
-    old_set, new_set = set(old), set(new)
-    for r in old:
-        if r not in new_set:
-            conn.execute(
-                delete(H).where(
-                    H.c.portfolio_node_tree_id == tree_id,
-                    H.c.child_node_id == r.child,
-                    H.c.valid_range == r.validity,
-                )
-            )
-    new_rows = [
-        {
-            "portfolio_node_tree_id": tree_id,
-            "parent_node_id": r.parent,
-            "child_node_id": r.child,
-            "child_sort_order": r.order,
-            "valid_range": r.validity,
-        }
-        for r in new
-        if r not in old_set
-    ]
-    if new_rows:
-        conn.execute(insert(H), new_rows)
+    """Appends a new snapshot of the tree's hierarchy rows if they changed."""
+    if set(old) == set(new):
+        return
+    rows = sorted(new, key=lambda r: (_sort_key(r.validity), r.parent or 0, r.order, r.child))
+    store.append(conn, HIERARCHY_EVENT, {"id": tree_id, "rows": [
+        {"child_node_id": r.child, "parent_node_id": r.parent, "child_sort_order": r.order, **r.validity.to_json()}
+        for r in rows
+    ]})
 
 
 def _row_dict(r: HRow) -> dict:
@@ -721,9 +688,7 @@ def _validate_hierarchy(conn: Connection, items: list[HierarchyItem]) -> None:
             seen.add(node)
             node = parent_of.get(node)
     if child_set:
-        existing = set(
-            conn.execute(select(NK.c.portfolio_node_id).where(NK.c.portfolio_node_id.in_(child_set))).scalars()
-        )
+        existing = set(store.latest(conn, NODE_EVENT))
         missing = sorted(child_set - existing)
         if missing:
             raise InvalidInput(f"Nodes not found: {missing}")
@@ -780,7 +745,7 @@ def save_hierarchy(
     if _index_at(tree_versions_, day) is None:
         warnings.append(f"The tree itself is not valid on {day}.")
     node_versions_ = _load_versions(conn, NODE)
-    codes = dict(conn.execute(select(NK.c.portfolio_node_id, NK.c.portfolio_node_code)).all())
+    codes = {eid: doc["code"] for eid, doc in store.latest(conn, NODE_EVENT).items()}
     for child in desired:
         span = _lifespan(node_versions_[child])
         covers_start = span.lower is None or span.lower <= day
@@ -808,7 +773,7 @@ def save_hierarchy(
 
 def _node_labels(conn: Connection) -> dict[int, str]:
     versions = _load_versions(conn, NODE)
-    codes = dict(conn.execute(select(NK.c.portfolio_node_id, NK.c.portfolio_node_code)).all())
+    codes = {eid: doc["code"] for eid, doc in store.latest(conn, NODE_EVENT).items()}
     return {
         eid: f"'{vs[-1].attrs['portfolio_node_name']}' ({codes[eid]})" for eid, vs in versions.items() if eid in codes
     }

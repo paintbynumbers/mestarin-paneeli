@@ -3,13 +3,9 @@
 Web app for maintaining portfolio nodes, trees and the tree hierarchies as time series:
 names, descriptions, tags and hierarchies can change effective from any date.
 
-| Table | Columns | |
-|---|---|---|
-| `portfolio_node_key` | `portfolio_node_id`, `portfolio_node_code` | node identity + business key |
-| `portfolio_node` | `portfolio_node_id`, `portfolio_node_name`, `valid_range`, `description`, `tag` | node versions |
-| `portfolio_node_tree_key` | `portfolio_node_tree_id` | tree identity |
-| `portfolio_node_tree` | `portfolio_node_tree_id`, `portfolio_node_tree_name`, `valid_range`, `description` | tree versions |
-| `portfolio_node_tree_hierarchy` | `portfolio_node_tree_id`, `parent_node_id`, `child_node_id`, `child_sort_order`, `valid_range` | hierarchy versions |
+All data is stored in one existing, generic PostgreSQL table `events`
+(`id, entity_type, schema_version, source, payload jsonb, created_at`). The app creates no
+tables; it only inserts into and reads from that table. See [Storage](#storage-the-events-table).
 
 Backend: Python / FastAPI / SQLAlchemy Core. Frontend: plain HTML + JavaScript (no build step).
 
@@ -36,8 +32,7 @@ The database connection is configured separately via environment variables
 | Variable | Meaning |
 |---|---|
 | `DATABASE_URL` | SQLAlchemy URL, e.g. `postgresql+psycopg://user:pw@host:5432/db` |
-| `DB_SCHEMA` | Optional schema name for the tables |
-| `DB_CREATE_SCHEMA` | Create missing tables at startup (default `false` outside test mode) |
+| `DB_SCHEMA` | Optional schema of the `events` table (default: the connection's `search_path`) |
 | `SEED_DEMO_DATA` | Load demo data into an empty database (default `false` outside test mode) |
 | `DB_POOL_SIZE`, `DB_ECHO` | Pool size, SQL logging |
 
@@ -47,23 +42,39 @@ $env:DATABASE_URL = "postgresql+psycopg://portfolio_app:***@db-host:5432/portfol
 .venv\Scripts\python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
 ```
 
-The schema DDL is in [schema/postgresql.sql](schema/postgresql.sql). On PostgreSQL
-`valid_range` is a native `daterange`; on other databases it is stored as text
-(`[2024-01-01,2025-01-01)`).
+The `events` table must exist: at startup the app checks it and stops with a clear error if it
+is missing. Only SQLite (test mode, or a `sqlite:///file.db` URL) gets its own `events` table
+created automatically.
 
-Schema changes for existing databases are in [schema/migrations](schema/migrations)
-(`DB_CREATE_SCHEMA` only creates missing tables, it does not add columns). Migration
-[003](schema/migrations/003_versioned_nodes_and_trees.sql) converts the earlier non-versioned
-tables. `DB_CREATE_SCHEMA` does not create the PostgreSQL exclusion constraints (they need the
-`btree_gist` extension) – use the DDL file for production databases.
+## Storage: the events table
+
+The table is used **append-only**: every change inserts one event per changed entity, holding
+that entity's whole current state (a snapshot). Nothing is updated or deleted; the full change
+history stays in the table. The current state of an entity is its event with the highest
+`payload.rev`.
+
+| `entity_type` | `payload` |
+|---|---|
+| `portfolio_node` | `{id, rev, code, versions: [{valid_from, valid_until, name, description, tag}]}` |
+| `portfolio_node_tree` | `{id, rev, versions: [{valid_from, valid_until, name, description}]}` |
+| `portfolio_node_tree_hierarchy` | `{id` (= tree id)`, rev, rows: [{child_node_id, parent_node_id, child_sort_order, valid_from, valid_until}]}` |
+
+* Our events have `source = 'portfolio-hierarchies'` and `schema_version = 1`; events of other
+  sources or entity types in the same table are ignored.
+* A deletion appends a tombstone `{id, rev, deleted: true}`. Ids are never reused.
+* Writes are serialized with a PostgreSQL advisory lock, so checks (unique codes, optimistic
+  locking of the hierarchy, revisions) see the latest committed state.
+* [schema/postgresql.sql](schema/postgresql.sql) documents the payloads and has data warehouse
+  queries that flatten the current state into rows (node versions, tree versions, hierarchy rows
+  with parent / child codes), plus an optional index for large tables.
 
 The app has no authentication – put it behind your organization's SSO / reverse proxy.
 
 ## Data model conventions
 
-* `valid_range` is half-open `[valid_from, valid_until)`; an empty bound means unbounded.
-* **Nodes and trees are versioned (SCD type 2).** The `*_key` table holds the identity; the
-  version table holds one row per version of the attribute values. A node's versions are
+* Validity periods are half-open `[valid_from, valid_until)`; an empty bound means unbounded.
+* **Nodes and trees are versioned (SCD type 2).** An entity has an identity (id, and for nodes
+  the business key) and a list of versions of its attribute values. A node's versions are
   contiguous and do not overlap, so together they form its time series. The start of the first
   version and the end of the last one are the node's *lifespan*.
 * **Change effective from date D**: the version valid on D is split – the old values stay until
@@ -87,21 +98,22 @@ The app has no authentication – put it behind your organization's SSO / revers
   that row is shortened; any other overlap is rejected.
 * Root nodes of a tree have `parent_node_id = NULL`. A node appears at most once per tree at
   any given date.
-* `portfolio_node_code` is the node's **business key** for linking it to other systems and the
+* The node `code` (`portfolio_node_code` in the warehouse queries) is the node's **business key** for linking it to other systems and the
   data warehouse. It is not versioned, is required, may contain only `A–Z a–z 0–9 _ - .`, and
-  is unique case-insensitively across all nodes – also ended ones. It can be changed at any
+  is unique case-insensitively across all nodes – also ended ones (a deleted node's code is free again). It can be changed at any
   time (also for nodes used in hierarchies); the change applies to all versions, so systems
   that refer to the old code must be updated. The data warehouse should join on the code, not on
-  `portfolio_node_id`, which is database-generated and differs between environments.
-* On PostgreSQL the views `v_portfolio_node` (node versions with code), `v_portfolio_node_tree`
-  and `v_portfolio_node_tree_hierarchy` (hierarchy rows with parent/child codes) expose the
-  data with explicit `valid_from` / `valid_until` for the data warehouse.
+  `portfolio_node_id`, which is generated by the app and differs between environments.
+* For the data warehouse, [schema/postgresql.sql](schema/postgresql.sql) has queries that turn
+  the events into node versions, tree versions and hierarchy rows (with parent / child codes)
+  with explicit `valid_from` / `valid_until`.
 * `description` (max 2000 chars) and `tag` (max 100 chars, nodes only) are optional; empty
-  values are stored as `NULL`. A change replaces all versioned values, so omitted fields are cleared.
+  values are stored as `null`. A change replaces all versioned values, so omitted fields are cleared.
 * Saving a hierarchy uses optimistic locking: if someone else saved the same tree after you
   opened it, the save is rejected and you are asked to reload.
 * Nodes referenced by any hierarchy row (including history) cannot be deleted – end their
-  lifespan instead. Deleting a tree deletes its versions and its hierarchy history.
+  lifespan instead. Deleting a tree hides it and its hierarchy (tombstone events); the earlier
+  events stay in the table.
 
 ## API
 

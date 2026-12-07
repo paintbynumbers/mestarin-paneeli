@@ -1,32 +1,55 @@
-"""Table definitions and database connection."""
+"""Database connection and the event store.
+
+All data is kept in one existing, generic table `events` (see schema/postgresql.sql):
+
+    id uuid, entity_type text, schema_version int, source text, payload jsonb, created_at timestamptz
+
+The app never creates or alters tables on PostgreSQL. Only the in-memory / file SQLite
+database used for tests and local trials gets its own `events` table.
+
+The table is used append-only: every change adds a new event holding the *whole* current
+state (a snapshot) of one entity; rows are never updated or deleted. The current state of
+an entity is its event with the highest `payload.rev`. A deletion is an event with
+`payload.deleted = true`. Our events are recognised by `source` + `entity_type`:
+
+    entity_type                     payload
+    portfolio_node                  {id, rev, code, versions: [{valid_from, valid_until, name, description, tag}]}
+    portfolio_node_tree             {id, rev, versions: [{valid_from, valid_until, name, description}]}
+    portfolio_node_tree_hierarchy   {id (= tree id), rev, rows: [{child_node_id, parent_node_id,
+                                     child_sort_order, valid_from, valid_until}]}
+
+Dates are ISO strings, null = unbounded. valid_until is exclusive.
+"""
 
 from __future__ import annotations
 
 import threading
+import uuid
 from contextlib import contextmanager
 from typing import Iterator
 
 from sqlalchemy import (
     Column,
     Connection,
-    ForeignKey,
-    Identity,
-    Index,
+    DateTime,
     Integer,
     MetaData,
-    PrimaryKeyConstraint,
-    String,
     Table,
+    Text,
+    Uuid,
+    and_,
+    case,
     create_engine,
-    event,
     func,
+    select,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.types import JSON
 
 from .config import Settings
-from .ranges import DateRangeType, sqlite_range_contains
 
 metadata = MetaData()
 
@@ -35,132 +58,84 @@ TAG_MAX = 100
 CODE_MAX = 100
 CODE_PATTERN = r"^[A-Za-z0-9_.\-]+$"
 
-# ---------------------------------------------------------------- time model
-#
-# Nodes and trees are versioned (SCD type 2): the *_key table holds the entity's
-# identity (id, and for nodes the business key) and the version table holds one row
-# per version of its attributes. valid_range is the half-open period [from, until)
-# during which the version applies. Versions of one entity are contiguous and do not
-# overlap, so together they form the entity's time series; the first version's start
-# and the last version's end are the entity's lifespan.
-#
-# The hierarchy table is versioned the same way: each row is a node's position in a
-# tree during valid_range.
+EVENT_SOURCE = "portfolio-hierarchies"
+SCHEMA_VERSION = 1
 
-portfolio_node_key = Table(
-    "portfolio_node_key",
-    metadata,
-    Column("portfolio_node_id", Integer, Identity(), primary_key=True),
-    # Business key: links the node to data in other systems / the data warehouse.
-    # Unique (case-insensitively) across all nodes, also ended ones. Not versioned; can be changed.
-    Column("portfolio_node_code", String(CODE_MAX), nullable=False),
-)
-Index("ux_portfolio_node_code", func.upper(portfolio_node_key.c.portfolio_node_code), unique=True)
+NODE_EVENT = "portfolio_node"
+TREE_EVENT = "portfolio_node_tree"
+HIERARCHY_EVENT = "portfolio_node_tree_hierarchy"
 
-portfolio_node = Table(
-    "portfolio_node",
+# Serializes writers on PostgreSQL (pg_advisory_xact_lock key; arbitrary but fixed).
+WRITE_LOCK_KEY = 7_014_220_431
+
+events = Table(
+    "events",
     metadata,
-    Column("portfolio_node_id", Integer, ForeignKey("portfolio_node_key.portfolio_node_id"), nullable=False),
-    Column("portfolio_node_name", String(255), nullable=False),
-    Column("valid_range", DateRangeType(), nullable=False),
-    Column("description", String(DESCRIPTION_MAX), nullable=True),
-    Column("tag", String(TAG_MAX), nullable=True),
-    PrimaryKeyConstraint("portfolio_node_id", "valid_range"),
+    Column("id", Uuid, primary_key=True, default=uuid.uuid4),
+    Column("entity_type", Text, nullable=False),
+    Column("schema_version", Integer, nullable=False, default=SCHEMA_VERSION),
+    Column("source", Text),
+    Column("payload", JSON().with_variant(JSONB(), "postgresql"), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
 )
 
-portfolio_node_tree_key = Table(
-    "portfolio_node_tree_key",
-    metadata,
-    Column("portfolio_node_tree_id", Integer, Identity(), primary_key=True),
-)
-
-portfolio_node_tree = Table(
-    "portfolio_node_tree",
-    metadata,
-    Column(
-        "portfolio_node_tree_id",
-        Integer,
-        ForeignKey("portfolio_node_tree_key.portfolio_node_tree_id"),
-        nullable=False,
-    ),
-    Column("portfolio_node_tree_name", String(255), nullable=False),
-    Column("valid_range", DateRangeType(), nullable=False),
-    Column("description", String(DESCRIPTION_MAX), nullable=True),
-    PrimaryKeyConstraint("portfolio_node_tree_id", "valid_range"),
-)
-
-# Root-level nodes have parent_node_id = NULL.
-portfolio_node_tree_hierarchy = Table(
-    "portfolio_node_tree_hierarchy",
-    metadata,
-    Column(
-        "portfolio_node_tree_id",
-        Integer,
-        ForeignKey("portfolio_node_tree_key.portfolio_node_tree_id"),
-        nullable=False,
-    ),
-    Column("parent_node_id", Integer, ForeignKey("portfolio_node_key.portfolio_node_id"), nullable=True),
-    Column("child_node_id", Integer, ForeignKey("portfolio_node_key.portfolio_node_id"), nullable=False),
-    Column("child_sort_order", Integer, nullable=False),
-    Column("valid_range", DateRangeType(), nullable=False),
-    PrimaryKeyConstraint("portfolio_node_tree_id", "child_node_id", "valid_range"),
-)
+def _ours(entity_type: str):
+    return (events.c.entity_type == entity_type, events.c.source == EVENT_SOURCE)
 
 
-def postgres_dw_view_sql(prefix: str = "") -> list[str]:
-    """Data warehouse views (business keys instead of internal ids, explicit from/until dates).
+def _int_field(entity_type: str, field: str):
+    """payload.<field> as integer – only evaluated for our own events. The table is shared, and
+    PostgreSQL may evaluate WHERE conditions in any order, so an unguarded cast could fail on
+    another system's payload; CASE keeps the evaluation order."""
+    return case((and_(*_ours(entity_type)), events.c.payload[field].as_integer()))
 
-    Keep in sync with schema/postgresql.sql.
-    """
-    return [
-        f"""
-CREATE OR REPLACE VIEW {prefix}v_portfolio_node AS
-SELECT
-    k.portfolio_node_id,
-    k.portfolio_node_code,
-    n.portfolio_node_name,
-    n.description,
-    n.tag,
-    lower(n.valid_range)        AS valid_from,
-    upper(n.valid_range)        AS valid_until,
-    n.valid_range
-FROM {prefix}portfolio_node n
-JOIN {prefix}portfolio_node_key k ON k.portfolio_node_id = n.portfolio_node_id
-""",
-        f"""
-CREATE OR REPLACE VIEW {prefix}v_portfolio_node_tree AS
-SELECT
-    t.portfolio_node_tree_id,
-    t.portfolio_node_tree_name,
-    t.description,
-    lower(t.valid_range)        AS valid_from,
-    upper(t.valid_range)        AS valid_until,
-    t.valid_range
-FROM {prefix}portfolio_node_tree t
-""",
-        f"""
-CREATE OR REPLACE VIEW {prefix}v_portfolio_node_tree_hierarchy AS
-SELECT
-    h.portfolio_node_tree_id,
-    p.portfolio_node_code       AS parent_node_code,
-    c.portfolio_node_code       AS child_node_code,
-    h.child_sort_order,
-    lower(h.valid_range)        AS valid_from,
-    upper(h.valid_range)        AS valid_until,
-    h.valid_range
-FROM {prefix}portfolio_node_tree_hierarchy h
-JOIN {prefix}portfolio_node_key c      ON c.portfolio_node_id = h.child_node_id
-LEFT JOIN {prefix}portfolio_node_key p ON p.portfolio_node_id = h.parent_node_id
-""",
-    ]
+
+def latest(conn: Connection, entity_type: str, eid: int | None = None) -> dict[int, dict]:
+    """Current state (payload of the newest revision) per entity id, deleted ones excluded."""
+    _id, _rev = _int_field(entity_type, "id"), _int_field(entity_type, "rev")
+    rn = func.row_number().over(partition_by=_id, order_by=_rev.desc())
+    q = select(events.c.payload, rn.label("rn")).where(*_ours(entity_type))
+    if eid is not None:
+        q = q.where(_id == eid)
+    sub = q.subquery()
+    out = {}
+    for (payload,) in conn.execute(select(sub.c.payload).where(sub.c.rn == 1)):
+        if not payload.get("deleted"):
+            out[payload["id"]] = payload
+    return out
+
+
+def append(conn: Connection, entity_type: str, payload: dict) -> dict:
+    """Appends a new revision of the entity `payload["id"]`; returns the stored payload."""
+    eid = payload["id"]
+    _id, _rev = _int_field(entity_type, "id"), _int_field(entity_type, "rev")
+    current = conn.execute(select(func.max(_rev)).where(*_ours(entity_type), _id == eid)).scalar()
+    stored = {**payload, "rev": (current or 0) + 1}
+    conn.execute(events.insert().values(
+        entity_type=entity_type, schema_version=SCHEMA_VERSION, source=EVENT_SOURCE, payload=stored,
+    ))
+    return stored
+
+
+def next_id(conn: Connection, entity_type: str) -> int:
+    """A new entity id: ids are never reused, also not those of deleted entities."""
+    _id = _int_field(entity_type, "id")
+    return (conn.execute(select(func.max(_id)).where(*_ours(entity_type))).scalar() or 0) + 1
+
+
+def has_any(conn: Connection, entity_type: str) -> bool:
+    return conn.execute(select(events.c.id).where(*_ours(entity_type)).limit(1)).first() is not None
 
 
 class Database:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.engine = self._create_engine(settings)
-        # In-memory SQLite uses one shared connection, so transactions are serialized.
+        self.is_postgres = self.engine.dialect.name == "postgresql"
+        # In-memory SQLite uses one shared connection, so all transactions are serialized.
+        # Other SQLite databases serialize writers in-process; PostgreSQL uses an advisory lock.
         self._lock = threading.RLock() if settings.in_memory else None
+        self._write_lock = threading.RLock() if not self.is_postgres and not settings.in_memory else None
 
     @staticmethod
     def _create_engine(settings: Settings) -> Engine:
@@ -184,35 +159,39 @@ class Database:
                 pool_pre_ping=True,
                 echo=settings.echo,
             )
-
-        if engine.dialect.name == "sqlite":
-
-            @event.listens_for(engine, "connect")
-            def _sqlite_setup(dbapi_conn, _record):
-                dbapi_conn.create_function("range_contains", 2, sqlite_range_contains, deterministic=True)
-                cur = dbapi_conn.cursor()
-                cur.execute("PRAGMA foreign_keys=ON")
-                cur.close()
-
         if settings.db_schema:
             engine = engine.execution_options(schema_translate_map={None: settings.db_schema})
         return engine
 
-    def create_schema(self) -> None:
+    def prepare(self) -> None:
+        """SQLite: creates the events table if missing. PostgreSQL: only checks that it exists."""
         with self.engine.begin() as conn:
-            metadata.create_all(conn)
-            if conn.dialect.name == "postgresql":
-                prefix = f'"{self.settings.db_schema}".' if self.settings.db_schema else ""
-                for sql in postgres_dw_view_sql(prefix):
-                    conn.execute(text(sql))
+            if not self.is_postgres:
+                metadata.create_all(conn)
+                return
+            try:
+                conn.execute(select(events.c.id).limit(0))
+            except Exception as exc:  # noqa: BLE001 – re-raised with a clearer message
+                where = f'schema "{self.settings.db_schema}"' if self.settings.db_schema else "the search_path"
+                raise RuntimeError(
+                    f"Table 'events' not found in {where}. The app does not create tables on PostgreSQL; "
+                    "create it first (schema/postgresql.sql)."
+                ) from exc
 
     @contextmanager
-    def transaction(self) -> Iterator[Connection]:
-        if self._lock is None:
-            with self.engine.begin() as conn:
+    def transaction(self, write: bool = False) -> Iterator[Connection]:
+        if self._lock is not None:
+            with self._lock, self.engine.begin() as conn:
+                yield conn
+        elif self._write_lock is not None and write:
+            with self._write_lock, self.engine.begin() as conn:
                 yield conn
         else:
-            with self._lock, self.engine.begin() as conn:
+            with self.engine.begin() as conn:
+                if write and self.is_postgres:
+                    # Taken before anything is read, so checks (unique codes, optimistic
+                    # locking, revisions) see the latest committed state.
+                    conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": WRITE_LOCK_KEY})
                 yield conn
 
     def dispose(self) -> None:

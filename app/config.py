@@ -7,9 +7,7 @@ mode with an internal in-memory SQLite database loaded with demo data.
 Environment variables:
   DATABASE_URL      SQLAlchemy connection URL, e.g.
                     postgresql+psycopg://user:password@host:5432/dbname
-  DB_SCHEMA         (optional) database schema, e.g. "portfolio"
-  DB_CREATE_SCHEMA  true/false – create tables on startup.
-                    Default: true in in-memory mode, false otherwise.
+  DB_SCHEMA         (optional) schema of the existing `events` table (default: search_path)
   SEED_DEMO_DATA    true/false – load demo data into an empty database.
                     Default: true in in-memory mode, false otherwise.
   DB_POOL_SIZE      (optional) connection pool size, default 5
@@ -50,7 +48,6 @@ def _bool(name: str, default: bool) -> bool:
 class Settings:
     database_url: str
     db_schema: str | None
-    create_schema: bool
     seed_demo_data: bool
     pool_size: int
     echo: bool
@@ -74,7 +71,6 @@ def load_settings(env_file: Path | None = None) -> Settings:
     return Settings(
         database_url=url,
         db_schema=os.environ.get("DB_SCHEMA", "").strip() or None,
-        create_schema=_bool("DB_CREATE_SCHEMA", in_memory),
         seed_demo_data=_bool("SEED_DEMO_DATA", in_memory),
         pool_size=int(os.environ.get("DB_POOL_SIZE", "5")),
         echo=_bool("DB_ECHO", False),
